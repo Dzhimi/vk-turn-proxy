@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -44,6 +45,35 @@ import (
 	"github.com/pion/turn/v5"
 	"github.com/xtaci/smux"
 )
+
+const (
+	heartbeatMagic       = "JPNHBT01"
+	heartbeatPacketSize  = 13
+	heartbeatPingType    = byte(1)
+	heartbeatPongType    = byte(2)
+	heartbeatInterval    = 15 * time.Second
+	heartbeatPongTimeout = 10 * time.Second
+)
+
+// The JPN SRTP build patch disables heartbeat because SRTP uses a different frame protocol.
+var heartbeatEnabled = true
+
+func makeHeartbeatPing(sequence uint32) []byte {
+	packet := make([]byte, heartbeatPacketSize)
+	copy(packet, heartbeatMagic)
+	packet[len(heartbeatMagic)] = heartbeatPingType
+	binary.BigEndian.PutUint32(packet[len(heartbeatMagic)+1:], sequence)
+	return packet
+}
+
+func parseHeartbeatPong(packet []byte) (uint32, bool) {
+	if len(packet) != heartbeatPacketSize ||
+		string(packet[:len(heartbeatMagic)]) != heartbeatMagic ||
+		packet[len(heartbeatMagic)] != heartbeatPongType {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(packet[len(heartbeatMagic)+1:]), true
+}
 
 type getCredsFunc func(ctx context.Context, link string, streamID int) (string, string, string, error)
 
@@ -1467,7 +1497,9 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 	}
 
 	wg := sync.WaitGroup{}
-	wg.Add(1)
+	wg.Add(3)
+	pongCh := make(chan uint32, 1)
+	var dtlsWriteMu sync.Mutex
 	context.AfterFunc(dtlsctx, func() {
 		if err := dtlsConn.SetDeadline(time.Now()); err != nil {
 			log.Printf("[STREAM %d] Warning: SetDeadline failed: %v", streamID, err)
@@ -1475,14 +1507,22 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 	})
 
 	go func() {
+		defer wg.Done()
 		defer dtlscancel()
 		for {
 			select {
 			case <-dtlsctx.Done():
 				return
 			case pkt := <-inboundChan:
-				_, _ = dtlsConn.Write(pkt.Data[:pkt.N])
+				dtlsWriteMu.Lock()
+				_ = dtlsConn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				_, writeErr := dtlsConn.Write(pkt.Data[:pkt.N])
+				dtlsWriteMu.Unlock()
 				packetPool.Put(pkt)
+				if writeErr != nil {
+					log.Printf("[STREAM %d] DTLS write failed: %v", streamID, writeErr)
+					return
+				}
 			}
 		}
 	}()
@@ -1497,6 +1537,17 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 				return
 			}
 
+			if heartbeatEnabled {
+				if sequence, isPong := parseHeartbeatPong(buf[:n]); isPong {
+					select {
+					case pongCh <- sequence:
+					case <-dtlsctx.Done():
+						return
+					}
+					continue
+				}
+			}
+
 			// Send back to the active WG client
 			if peerAddr := activeLocalPeer.Load(); peerAddr != nil {
 				if addr, ok := peerAddr.(net.Addr); ok {
@@ -1504,6 +1555,87 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 						log.Printf("[STREAM %d] failed to forward packet to local peer: %v", streamID, err)
 					}
 				}
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if !heartbeatEnabled {
+			return
+		}
+
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		timer := time.NewTimer(time.Hour)
+		if !timer.Stop() {
+			<-timer.C
+		}
+		defer timer.Stop()
+
+		var timerC <-chan time.Time
+		var sequence uint32
+		var pendingSequence uint32
+		pending := false
+
+		stopPongTimer := func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerC = nil
+		}
+
+		for {
+			select {
+			case <-dtlsctx.Done():
+				return
+			case <-ticker.C:
+				if pending {
+					continue
+				}
+				sequence++
+				ping := makeHeartbeatPing(sequence)
+
+				dtlsWriteMu.Lock()
+				_ = dtlsConn.SetWriteDeadline(time.Now().Add(heartbeatPongTimeout))
+				_, writeErr := dtlsConn.Write(ping)
+				dtlsWriteMu.Unlock()
+				if writeErr != nil {
+					log.Printf("[STREAM %d] heartbeat PING write failed: %v", streamID, writeErr)
+					dtlscancel()
+					return
+				}
+
+				pendingSequence = sequence
+				pending = true
+				timer.Reset(heartbeatPongTimeout)
+				timerC = timer.C
+
+			case ackSequence := <-pongCh:
+				if pending && ackSequence == pendingSequence {
+					pending = false
+					stopPongTimer()
+				}
+
+			case <-timerC:
+				if pending {
+					select {
+					case ackSequence := <-pongCh:
+						if ackSequence == pendingSequence {
+							pending = false
+							timerC = nil
+							continue
+						}
+					default:
+					}
+					log.Printf("[STREAM %d] heartbeat PONG timeout (sequence %d); reconnecting", streamID, pendingSequence)
+					dtlscancel()
+					return
+				}
+				timerC = nil
 			}
 		}
 	}()

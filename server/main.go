@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,6 +19,29 @@ import (
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/xtaci/smux"
 )
+
+const (
+	heartbeatMagic        = "JPNHBT01"
+	heartbeatPacketSize   = 13
+	heartbeatPingType     = byte(1)
+	heartbeatPongType     = byte(2)
+	heartbeatCheckEvery   = 5 * time.Second
+	heartbeatDeadAfter    = 60 * time.Second
+	heartbeatWriteTimeout = 10 * time.Second
+)
+
+func isHeartbeatPing(packet []byte) bool {
+	return len(packet) == heartbeatPacketSize &&
+		string(packet[:len(heartbeatMagic)]) == heartbeatMagic &&
+		packet[len(heartbeatMagic)] == heartbeatPingType
+}
+
+func makeHeartbeatPong(ping []byte) []byte {
+	pong := make([]byte, heartbeatPacketSize)
+	copy(pong, ping)
+	pong[len(heartbeatMagic)] = heartbeatPongType
+	return pong
+}
 
 func main() {
 	listen := flag.String("listen", "0.0.0.0:56000", "listen on ip:port")
@@ -133,14 +157,14 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 		return
 	}
 	defer func() {
-		if err = serverConn.Close(); err != nil {
-			log.Printf("failed to close outgoing connection: %s", err)
+		if closeErr := serverConn.Close(); closeErr != nil {
+			log.Printf("failed to close outgoing connection: %s", closeErr)
 		}
 	}()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
 	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+
 	context.AfterFunc(ctx2, func() {
 		if err := conn.SetDeadline(time.Now()); err != nil {
 			log.Printf("failed to set incoming deadline: %s", err)
@@ -149,6 +173,16 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 			log.Printf("failed to set outgoing deadline: %s", err)
 		}
 	})
+
+	// Do not enforce the heartbeat timeout until this peer sends its first
+	// valid PING. Older clients therefore keep the original forwarding behavior.
+	var lastHeartbeat atomic.Int64
+	var dtlsWriteMu sync.Mutex
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	// DTLS -> WireGuard. Heartbeat control frames are consumed locally.
 	go func() {
 		defer wg.Done()
 		defer cancel2()
@@ -159,27 +193,45 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 				return
 			default:
 			}
-			if err1 := conn.SetReadDeadline(time.Now().Add(time.Minute * 30)); err1 != nil {
-				log.Printf("Failed: %s", err1)
+
+			if err := conn.SetReadDeadline(time.Now().Add(30 * time.Minute)); err != nil {
+				log.Printf("failed to set DTLS read deadline: %v", err)
 				return
 			}
-			n, err1 := conn.Read(buf)
-			if err1 != nil {
-				log.Printf("Failed: %s", err1)
+			n, readErr := conn.Read(buf)
+			if readErr != nil {
+				log.Printf("DTLS read failed: %v", readErr)
 				return
 			}
 
-			if err1 = serverConn.SetWriteDeadline(time.Now().Add(time.Minute * 30)); err1 != nil {
-				log.Printf("Failed: %s", err1)
+			packet := buf[:n]
+			if isHeartbeatPing(packet) {
+				lastHeartbeat.Store(time.Now().UnixNano())
+				pong := makeHeartbeatPong(packet)
+
+				dtlsWriteMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(heartbeatWriteTimeout))
+				_, writeErr := conn.Write(pong)
+				dtlsWriteMu.Unlock()
+				if writeErr != nil {
+					log.Printf("heartbeat PONG write failed: %v", writeErr)
+					return
+				}
+				continue
+			}
+
+			if err := serverConn.SetWriteDeadline(time.Now().Add(30 * time.Minute)); err != nil {
+				log.Printf("failed to set WireGuard write deadline: %v", err)
 				return
 			}
-			_, err1 = serverConn.Write(buf[:n])
-			if err1 != nil {
-				log.Printf("Failed: %s", err1)
+			if _, err := serverConn.Write(packet); err != nil {
+				log.Printf("WireGuard write failed: %v", err)
 				return
 			}
 		}
 	}()
+
+	// WireGuard -> DTLS.
 	go func() {
 		defer wg.Done()
 		defer cancel2()
@@ -190,27 +242,51 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 				return
 			default:
 			}
-			if err1 := serverConn.SetReadDeadline(time.Now().Add(time.Minute * 30)); err1 != nil {
-				log.Printf("Failed: %s", err1)
+
+			if err := serverConn.SetReadDeadline(time.Now().Add(30 * time.Minute)); err != nil {
+				log.Printf("failed to set WireGuard read deadline: %v", err)
 				return
 			}
-			n, err1 := serverConn.Read(buf)
-			if err1 != nil {
-				log.Printf("Failed: %s", err1)
+			n, readErr := serverConn.Read(buf)
+			if readErr != nil {
+				log.Printf("WireGuard read failed: %v", readErr)
 				return
 			}
 
-			if err1 = conn.SetWriteDeadline(time.Now().Add(time.Minute * 30)); err1 != nil {
-				log.Printf("Failed: %s", err1)
-				return
-			}
-			_, err1 = conn.Write(buf[:n])
-			if err1 != nil {
-				log.Printf("Failed: %s", err1)
+			dtlsWriteMu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+			_, writeErr := conn.Write(buf[:n])
+			dtlsWriteMu.Unlock()
+			if writeErr != nil {
+				log.Printf("DTLS write failed: %v", writeErr)
 				return
 			}
 		}
 	}()
+
+	// A client that never sends PING is treated as a legacy client.
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(heartbeatCheckEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx2.Done():
+				return
+			case <-ticker.C:
+				last := lastHeartbeat.Load()
+				if last == 0 {
+					continue
+				}
+				if time.Since(time.Unix(0, last)) > heartbeatDeadAfter {
+					log.Printf("heartbeat timeout from %s; closing session", conn.RemoteAddr())
+					cancel2()
+					return
+				}
+			}
+		}
+	}()
+
 	wg.Wait()
 }
 

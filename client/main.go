@@ -1559,8 +1559,6 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 		}
 	}()
 
-	}()
-
 	go func() {
 		defer wg.Done()
 		if !heartbeatEnabled {

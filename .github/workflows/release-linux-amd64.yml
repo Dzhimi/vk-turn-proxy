@@ -27,6 +27,9 @@ jobs:
           go-version: '1.25.5'
           cache: false
 
+      - name: Download SRTP module checksums
+        run: go mod download github.com/pion/rtp@v1.10.1 github.com/pion/srtp/v3@v3.0.10
+
       - name: Test heartbeat implementation
         run: go test ./server -run TestHeartbeat -count=1
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
@@ -206,17 +207,30 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 
 			packet := buf[:n]
 			if isHeartbeatPing(packet) {
+				sequence := binary.BigEndian.Uint32(packet[len(heartbeatMagic)+1:])
+				log.Printf("[HEARTBEAT] PING RECEIVED from %s (sequence %d)", conn.RemoteAddr(), sequence)
+
 				lastHeartbeat.Store(time.Now().UnixNano())
 				pong := makeHeartbeatPong(packet)
 
 				dtlsWriteMu.Lock()
-				_ = conn.SetWriteDeadline(time.Now().Add(heartbeatWriteTimeout))
-				_, writeErr := conn.Write(pong)
+				log.Printf("[HEARTBEAT] PONG SENDING to %s (sequence %d)", conn.RemoteAddr(), sequence)
+				if deadlineErr := conn.SetWriteDeadline(time.Now().Add(heartbeatWriteTimeout)); deadlineErr != nil {
+					log.Printf("[HEARTBEAT] PONG WRITE DEADLINE FAILED to %s (sequence %d): %v", conn.RemoteAddr(), sequence, deadlineErr)
+				}
+				written, writeErr := conn.Write(pong)
 				dtlsWriteMu.Unlock()
+
 				if writeErr != nil {
-					log.Printf("heartbeat PONG write failed: %v", writeErr)
+					log.Printf("[HEARTBEAT] PONG FAILED to %s (sequence %d): %v", conn.RemoteAddr(), sequence, writeErr)
 					return
 				}
+				if written != len(pong) {
+					log.Printf("[HEARTBEAT] PONG FAILED to %s (sequence %d): short write (%d/%d bytes)", conn.RemoteAddr(), sequence, written, len(pong))
+					return
+				}
+
+				log.Printf("[HEARTBEAT] PONG SENT to %s (sequence %d, %d bytes)", conn.RemoteAddr(), sequence, written)
 				continue
 			}
 

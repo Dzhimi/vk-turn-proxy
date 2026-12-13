@@ -145,7 +145,7 @@ func closeHeartbeatGroupIfTimedOut(group *heartbeatGroup) bool {
 	cancels := detachHeartbeatGroupLocked(group)
 	heartbeatGroups.Unlock()
 
-	cancelHeartbeatGroup(group, cancels)
+	cancelHeartbeatGroup(group.sessionID, cancels)
 	return true
 }
 

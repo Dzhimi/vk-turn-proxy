@@ -110,7 +110,7 @@ func main() {
 				log.Printf("failed to close Legacy DTLS listener: %v", closeErr)
 			}
 		})
-		fmt.Printf("Listening for Legacy DTLS on %s\\n", addr)
+		fmt.Printf("Listening for Legacy DTLS on %s\n", addr)
 	}
 
 	wg1 := sync.WaitGroup{}

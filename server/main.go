@@ -22,16 +22,16 @@ import (
 )
 
 const (
-	heartbeatMagic           = "JPNHBT01"
+	heartbeatMagic            = "JPNHBT01"
 	heartbeatLegacyPacketSize = 13
-	heartbeatSessionIDSize   = 16
-	heartbeatSequenceOffset  = len(heartbeatMagic) + 1 + heartbeatSessionIDSize
-	heartbeatPacketSize      = heartbeatSequenceOffset + 4
-	heartbeatPingType        = byte(1)
-	heartbeatPongType        = byte(2)
-	heartbeatCheckEvery      = 5 * time.Second
-	heartbeatDeadAfter       = 60 * time.Second
-	heartbeatWriteTimeout    = 10 * time.Second
+	heartbeatSessionIDSize    = 16
+	heartbeatSequenceOffset   = len(heartbeatMagic) + 1 + heartbeatSessionIDSize
+	heartbeatPacketSize       = heartbeatSequenceOffset + 4
+	heartbeatPingType          = byte(1)
+	heartbeatPongType          = byte(2)
+	heartbeatCheckEvery        = 5 * time.Second
+	heartbeatDeadAfter         = 60 * time.Second
+	heartbeatWriteTimeout      = 10 * time.Second
 )
 
 // heartbeatGroups tracks all DTLS connections opened by one client process.

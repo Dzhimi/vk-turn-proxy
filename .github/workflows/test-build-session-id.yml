@@ -7,7 +7,7 @@ on:
       - heartbeat-session-timeout-30s
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -65,7 +65,29 @@ jobs:
       - name: Upload test binaries
         uses: actions/upload-artifact@v4
         with:
-          name: heartbeat-session-id-test-binaries
+          name: heartbeat-session-timeout-30s-linux-amd64
           path: dist/*
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish Linux server release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jpn-turn-server-v1.1.2
+          target_commitish: ${{ github.sha }}
+          name: JPN TURN Server v1.1.2 (30s session timeout)
+          body: |
+            Linux x86-64 (amd64) server with session-wide heartbeat timeout.
+
+            - A client session is considered disconnected after 30 seconds without a valid PING.
+            - Any valid PING from a stream refreshes the shared session timer.
+            - On timeout, all active connections associated with that Session ID are cancelled.
+            - A late PING cannot revive an expired session.
+            - Intended for the JPN Legacy DTLS heartbeat client; do not use with SRTP mode.
+
+            Built from commit: ${{ github.sha }}
+            Source branch: heartbeat-session-timeout-30s
+          prerelease: true
+          files: |
+            dist/server-linux-amd64
+            dist/SHA256SUMS

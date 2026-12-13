@@ -150,7 +150,7 @@ func TestExpiredHeartbeatSessionCannotBeRevived(t *testing.T) {
 	if recordHeartbeatPing(oldGroup) {
 		t.Fatal("a late PING from an expired stream was accepted")
 	}
-	if heartbeatGroups.groups[sessionID] != newGroup {
+	if !recordHeartbeatPing(newGroup) {
 		t.Fatal("late PING from the old session disturbed the new session")
 	}
 }

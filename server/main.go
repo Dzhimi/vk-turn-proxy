@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cacggghp/vk-turn-proxy/tcputil"
+	"github.com/cacggghp/vk-turn-proxy/server/srtpwrap"
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/xtaci/smux"
@@ -47,7 +48,11 @@ func main() {
 	listen := flag.String("listen", "0.0.0.0:56000", "listen on ip:port")
 	connect := flag.String("connect", "", "connect to ip:port")
 	vlessMode := flag.Bool("vless", false, "VLESS mode: forward TCP connections (for VLESS) instead of UDP packets")
+	srtpMode := flag.Bool("srtp", false, "DTLS-SRTP transport for WireGuard UDP forwarding")
 	flag.Parse()
+	if *srtpMode && *vlessMode {
+		log.Fatal("-srtp and -vless cannot be used together")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -68,35 +73,45 @@ func main() {
 	if len(*connect) == 0 {
 		log.Panicf("server address is required")
 	}
-	// Generate a certificate and private key to secure the connection
-	certificate, genErr := selfsign.GenerateSelfSigned()
-	if genErr != nil {
-		panic(genErr)
-	}
+	var legacyListener net.Listener
+	var srtpListener *srtpwrap.Server
 
-	//
-	// Everything below is the pion-DTLS API! Thanks for using it ❤️.
-	//
-
-	// Connect to a DTLS server
-	listener, err := dtls.ListenWithOptions(
-		"udp",
-		addr,
-		dtls.WithCertificates(certificate),
-		dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
-		dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
-		dtls.WithConnectionIDGenerator(dtls.RandomCIDGenerator(8)),
-	)
-	if err != nil {
-		panic(err)
-	}
-	context.AfterFunc(ctx, func() {
-		if err = listener.Close(); err != nil {
+	if *srtpMode {
+		srtpListener, err = srtpwrap.Listen(addr)
+		if err != nil {
 			panic(err)
 		}
-	})
+		context.AfterFunc(ctx, func() {
+			if closeErr := srtpListener.Close(); closeErr != nil {
+				log.Printf("failed to close SRTP listener: %v", closeErr)
+			}
+		})
+		log.Printf("Listening for DTLS-SRTP on %s", srtpListener.Addr())
+	} else {
+		// Generate a certificate and private key to secure the Legacy DTLS connection.
+		certificate, genErr := selfsign.GenerateSelfSigned()
+		if genErr != nil {
+			panic(genErr)
+		}
 
-	fmt.Println("Listening")
+		legacyListener, err = dtls.ListenWithOptions(
+			"udp",
+			addr,
+			dtls.WithCertificates(certificate),
+			dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
+			dtls.WithCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+			dtls.WithConnectionIDGenerator(dtls.RandomCIDGenerator(8)),
+		)
+		if err != nil {
+			panic(err)
+		}
+		context.AfterFunc(ctx, func() {
+			if closeErr := legacyListener.Close(); closeErr != nil {
+				log.Printf("failed to close Legacy DTLS listener: %v", closeErr)
+			}
+		})
+		fmt.Printf("Listening for Legacy DTLS on %s\\n", addr)
+	}
 
 	wg1 := sync.WaitGroup{}
 	for {
@@ -107,8 +122,17 @@ func main() {
 		default:
 		}
 		// Wait for a connection.
-		conn, err := listener.Accept()
+		var conn net.Conn
+		var err error
+		if *srtpMode {
+			conn, err = srtpListener.Accept(ctx)
+		} else {
+			conn, err = legacyListener.Accept()
+		}
 		if err != nil {
+			if ctx.Err() != nil {
+				continue
+			}
 			log.Println(err)
 			continue
 		}
@@ -122,7 +146,13 @@ func main() {
 			}()
 			log.Printf("Connection from %s\n", conn.RemoteAddr())
 
-			// Perform the handshake with a 30-second timeout
+			if *srtpMode {
+				log.Printf("DTLS-SRTP handshake complete: %s", conn.RemoteAddr())
+				handleSRTPConnection(ctx, conn, *connect)
+				return
+			}
+
+			// Perform the Legacy DTLS handshake with a 30-second timeout.
 			ctx1, cancel1 := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel1()
 
@@ -131,12 +161,12 @@ func main() {
 				log.Println("Type error: expected *dtls.Conn")
 				return
 			}
-			log.Println("Start handshake")
+			log.Println("Start Legacy DTLS handshake")
 			if err := dtlsConn.HandshakeContext(ctx1); err != nil {
-				log.Printf("Handshake failed: %v", err)
+				log.Printf("Legacy DTLS handshake failed: %v", err)
 				return
 			}
-			log.Println("Handshake done")
+			log.Println("Legacy DTLS handshake done")
 
 			if *vlessMode {
 				handleVLESSConnection(ctx, dtlsConn, *connect)
@@ -147,6 +177,95 @@ func main() {
 			log.Printf("Connection closed: %s\n", conn.RemoteAddr())
 		}(conn)
 	}
+}
+
+// handleSRTPConnection forwards decrypted SRTP payloads to a UDP backend (WireGuard).
+// The SRTP wrapper handles RTP framing, encryption and decryption. Heartbeat
+// frames are intentionally not used on this transport.
+func handleSRTPConnection(ctx context.Context, conn net.Conn, connectAddr string) {
+	serverConn, err := net.Dial("udp", connectAddr)
+	if err != nil {
+		log.Printf("SRTP backend dial failed: %v", err)
+		return
+	}
+	defer func() {
+		if closeErr := serverConn.Close(); closeErr != nil {
+			log.Printf("failed to close SRTP backend connection: %v", closeErr)
+		}
+	}()
+
+	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+
+	context.AfterFunc(ctx2, func() {
+		if err := conn.SetDeadline(time.Now()); err != nil {
+			log.Printf("failed to set SRTP connection deadline: %v", err)
+		}
+		if err := serverConn.SetDeadline(time.Now()); err != nil {
+			log.Printf("failed to set SRTP backend deadline: %v", err)
+		}
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Decrypted SRTP payload -> WireGuard.
+	go func() {
+		defer wg.Done()
+		defer cancel2()
+		buf := make([]byte, 1600)
+		for {
+			if err := conn.SetReadDeadline(time.Now().Add(30 * time.Minute)); err != nil {
+				log.Printf("SRTP read deadline failed: %v", err)
+				return
+			}
+			n, readErr := conn.Read(buf)
+			if readErr != nil {
+				if ctx2.Err() == nil {
+					log.Printf("SRTP read failed: %v", readErr)
+				}
+				return
+			}
+			if err := serverConn.SetWriteDeadline(time.Now().Add(30 * time.Minute)); err != nil {
+				log.Printf("WireGuard write deadline failed: %v", err)
+				return
+			}
+			if _, err := serverConn.Write(buf[:n]); err != nil {
+				log.Printf("WireGuard write from SRTP failed: %v", err)
+				return
+			}
+		}
+	}()
+
+	// WireGuard -> encrypted SRTP payload.
+	go func() {
+		defer wg.Done()
+		defer cancel2()
+		buf := make([]byte, 1600)
+		for {
+			if err := serverConn.SetReadDeadline(time.Now().Add(30 * time.Minute)); err != nil {
+				log.Printf("WireGuard read deadline failed: %v", err)
+				return
+			}
+			n, readErr := serverConn.Read(buf)
+			if readErr != nil {
+				if ctx2.Err() == nil {
+					log.Printf("WireGuard read for SRTP failed: %v", readErr)
+				}
+				return
+			}
+			if err := conn.SetWriteDeadline(time.Now().Add(30 * time.Minute)); err != nil {
+				log.Printf("SRTP write deadline failed: %v", err)
+				return
+			}
+			if _, err := conn.Write(buf[:n]); err != nil {
+				log.Printf("SRTP write failed: %v", err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
 }
 
 // handleUDPConnection forwards DTLS packets to a UDP backend (WireGuard).

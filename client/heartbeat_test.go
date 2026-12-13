@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -18,7 +19,10 @@ func TestHeartbeatPingPongSequence(t *testing.T) {
 	if ping[len(heartbeatMagic)] != heartbeatPingType {
 		t.Fatalf("PING type = %d, want %d", ping[len(heartbeatMagic)], heartbeatPingType)
 	}
-	if got := binary.BigEndian.Uint32(ping[len(heartbeatMagic)+1:]); got != sequence {
+	if !bytes.Equal(ping[len(heartbeatMagic)+1:heartbeatSequenceOffset], heartbeatSessionID[:]) {
+		t.Fatal("PING session ID does not match client session ID")
+	}
+	if got := binary.BigEndian.Uint32(ping[heartbeatSequenceOffset:]); got != sequence {
 		t.Fatalf("PING sequence = %08x, want %08x", got, sequence)
 	}
 
@@ -48,5 +52,12 @@ func TestHeartbeatRejectsInvalidPong(t *testing.T) {
 	pong[0] ^= 0xff
 	if _, ok := parseHeartbeatPong(pong); ok {
 		t.Fatal("packet with invalid magic was recognized as PONG")
+	}
+
+	pong = append([]byte(nil), ping...)
+	pong[len(heartbeatMagic)] = heartbeatPongType
+	pong[len(heartbeatMagic)+1] ^= 0xff
+	if _, ok := parseHeartbeatPong(pong); ok {
+		t.Fatal("PONG with a different session ID was recognized")
 	}
 }

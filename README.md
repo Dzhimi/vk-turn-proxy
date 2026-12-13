@@ -541,3 +541,8 @@ Xray сервер (config.json)
 
 С флагом `-no-dtls` можно отправлять пакеты без обфускации DTLS и подключаться к обычным серверам Wireguard. Может привести к бану от вк/яндекса.
 
+
+
+## Stable baseline
+
+See [STABLE_BASELINE.md](STABLE_BASELINE.md) for the verified JPN 1.3.5 + TURN server v1.1.1 configuration and the rollback boundary for the experimental Session ID work.

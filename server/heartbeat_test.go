@@ -119,7 +119,7 @@ func TestHeartbeatGroupUsesSharedActivityAcrossStreams(t *testing.T) {
 	}
 }
 
-func TestCloseHeartbeatGroupUnblocksAllRegisteredStreams(t *testing.T) {
+func TestHeartbeatTimeoutUnblocksAllRegisteredStreams(t *testing.T) {
 	var sessionID [heartbeatSessionIDSize]byte
 	sessionID[0] = 0x43
 
@@ -129,13 +129,20 @@ func TestCloseHeartbeatGroupUnblocksAllRegisteredStreams(t *testing.T) {
 		done chan error
 	}
 	streams := make([]testStream, 0, 2)
+	var group *heartbeatGroup
 	for i := 0; i < 2; i++ {
 		conn, peer := net.Pipe()
 		ctx, cancel := context.WithCancel(context.Background())
 		context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(time.Now())
 		})
-		registerHeartbeatConnection(sessionID, conn, cancel)
+		registeredGroup, unregister := registerHeartbeatConnection(sessionID, conn, cancel)
+		if group == nil {
+			group = registeredGroup
+		} else if group != registeredGroup {
+			t.Fatal("streams with the same session ID were placed in different groups")
+		}
+		defer unregister()
 		s := testStream{conn: conn, peer: peer, done: make(chan error, 1)}
 		streams = append(streams, s)
 		go func(peer net.Conn, done chan<- error) {
@@ -151,7 +158,10 @@ func TestCloseHeartbeatGroupUnblocksAllRegisteredStreams(t *testing.T) {
 		}
 	}()
 
-	closeHeartbeatGroup(sessionID)
+	group.lastHeartbeat.Store(time.Now().Add(-heartbeatDeadAfter).UnixNano())
+	if !closeHeartbeatGroupIfTimedOut(group) {
+		t.Fatal("expired heartbeat group was not closed")
+	}
 
 	for i, s := range streams {
 		select {

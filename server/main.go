@@ -74,8 +74,8 @@ func detachHeartbeatGroupLocked(group *heartbeatGroup) []context.CancelFunc {
 	return cancels
 }
 
-func cancelHeartbeatGroup(group *heartbeatGroup, cancels []context.CancelFunc) {
-	log.Printf("[HEARTBEAT] SESSION TIMEOUT id=%x; closing %d registered streams", group.sessionID, len(cancels))
+func cancelHeartbeatGroup(sessionID [heartbeatSessionIDSize]byte, cancels []context.CancelFunc) {
+	log.Printf("[HEARTBEAT] SESSION TIMEOUT id=%x; closing %d registered streams", sessionID, len(cancels))
 	for _, cancel := range cancels {
 		cancel()
 	}
@@ -101,7 +101,7 @@ func registerHeartbeatConnection(sessionID [heartbeatSessionIDSize]byte, conn ne
 	heartbeatGroups.Unlock()
 
 	if len(expiredCancels) != 0 {
-		cancelHeartbeatGroup(&heartbeatGroup{sessionID: sessionID}, expiredCancels)
+		cancelHeartbeatGroup(sessionID, expiredCancels)
 	}
 
 	return group, func() {
@@ -128,7 +128,7 @@ func recordHeartbeatPing(group *heartbeatGroup) bool {
 	if group.timedOut(time.Now()) {
 		cancels := detachHeartbeatGroupLocked(group)
 		heartbeatGroups.Unlock()
-		cancelHeartbeatGroup(group, cancels)
+		cancelHeartbeatGroup(group.sessionID, cancels)
 		return false
 	}
 	group.recordPing()

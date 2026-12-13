@@ -92,18 +92,18 @@ func TestHeartbeatGroupUsesSharedActivityAcrossStreams(t *testing.T) {
 	defer conn2.Close()
 	defer peer2.Close()
 
-	unregister1Group, unregister1 := registerHeartbeatConnection(sessionID, conn1, func() {})
+	group1, unregister1 := registerHeartbeatConnection(sessionID, conn1, func() {})
 	defer unregister1()
 	group2, unregister2 := registerHeartbeatConnection(sessionID, conn2, func() {})
 	defer unregister2()
 
-	if unregister1Group != group2 {
+	if group1 != group2 {
 		t.Fatal("streams with the same session ID did not share one heartbeat group")
 	}
 
 	now := time.Now()
-	unregister1Group.lastHeartbeat.Store(now.Add(-heartbeatDeadAfter + time.Second).UnixNano())
-	if unregister1Group.timedOut(now) {
+	group1.lastHeartbeat.Store(now.Add(-heartbeatDeadAfter + time.Second).UnixNano())
+	if group1.timedOut(now) {
 		t.Fatal("session timed out before the 30-second inactivity threshold")
 	}
 

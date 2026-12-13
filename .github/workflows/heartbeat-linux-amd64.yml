@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -34,7 +34,27 @@ jobs:
           mkdir -p dist
           go build -trimpath -ldflags "-s -w" -o dist/vk-turn-server-linux-amd64 ./server
           file dist/vk-turn-server-linux-amd64
-          sha256sum dist/vk-turn-server-linux-amd64
+          sha256sum dist/vk-turn-server-linux-amd64 > dist/SHA256SUMS
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jpn-turn-server-v1.1.1
+          target_commitish: ${{ github.sha }}
+          name: JPN TURN Server v1.1.1 (PING/PONG logging, Linux amd64)
+          body: |
+            Linux x86-64 (amd64) server binary built from the heartbeat-dev branch.
+
+            - Adds terminal logs for received PING frames and PONG send attempts/results.
+            - Includes client address and heartbeat sequence number in each log entry.
+            - Keeps the existing Legacy DTLS heartbeat protocol and timing unchanged.
+            - Built from commit: ${{ github.sha }}
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          files: |
+            dist/vk-turn-server-linux-amd64
+            dist/SHA256SUMS
 
       - name: Upload server binary
         uses: actions/upload-artifact@v4

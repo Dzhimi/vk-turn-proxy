@@ -1,0 +1,70 @@
+name: Build test binaries (session ID)
+
+on:
+  push:
+    branches:
+      - heartbeat-session-id
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and build Android client + Linux server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.5"
+          cache: false
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Set up Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
+      - name: Build Android arm64 client
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: 1
+          ANDROID_API: 21
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          TOOLCHAIN_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC="$TOOLCHAIN_BIN/aarch64-linux-android${ANDROID_API}-clang"
+          mkdir -p dist
+          go build -trimpath -ldflags "-s -w -checklinkname=0" -o dist/client-android-arm64 ./client
+          file dist/client-android-arm64
+
+      - name: Build Linux amd64 server
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: 0
+        run: |
+          go build -trimpath -ldflags "-s -w -checklinkname=0" -o dist/server-linux-amd64 ./server
+          file dist/server-linux-amd64
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum client-android-arm64 server-linux-amd64 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: heartbeat-session-id-test-binaries
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30

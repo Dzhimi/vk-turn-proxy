@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - heartbeat-session-id
+      - heartbeat-session-timeout-30s
 
 permissions:
   contents: read

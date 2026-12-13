@@ -47,13 +47,18 @@ import (
 )
 
 const (
-	heartbeatMagic       = "JPNHBT01"
-	heartbeatPacketSize  = 13
-	heartbeatPingType    = byte(1)
-	heartbeatPongType    = byte(2)
-	heartbeatInterval    = 15 * time.Second
-	heartbeatPongTimeout = 10 * time.Second
+	heartbeatMagic          = "JPNHBT01"
+	heartbeatSessionIDSize  = 16
+	heartbeatSequenceOffset = len(heartbeatMagic) + 1 + heartbeatSessionIDSize
+	heartbeatPacketSize     = heartbeatSequenceOffset + 4
+	heartbeatPingType       = byte(1)
+	heartbeatPongType       = byte(2)
+	heartbeatInterval       = 15 * time.Second
+	heartbeatPongTimeout    = 10 * time.Second
 )
+
+// One random ID is shared by every stream created by this client process.
+var heartbeatSessionID = uuid.New()
 
 // The JPN SRTP build patch disables heartbeat because SRTP uses a different frame protocol.
 var heartbeatEnabled = true
@@ -62,17 +67,19 @@ func makeHeartbeatPing(sequence uint32) []byte {
 	packet := make([]byte, heartbeatPacketSize)
 	copy(packet, heartbeatMagic)
 	packet[len(heartbeatMagic)] = heartbeatPingType
-	binary.BigEndian.PutUint32(packet[len(heartbeatMagic)+1:], sequence)
+	copy(packet[len(heartbeatMagic)+1:heartbeatSequenceOffset], heartbeatSessionID[:])
+	binary.BigEndian.PutUint32(packet[heartbeatSequenceOffset:], sequence)
 	return packet
 }
 
 func parseHeartbeatPong(packet []byte) (uint32, bool) {
 	if len(packet) != heartbeatPacketSize ||
 		string(packet[:len(heartbeatMagic)]) != heartbeatMagic ||
-		packet[len(heartbeatMagic)] != heartbeatPongType {
+		packet[len(heartbeatMagic)] != heartbeatPongType ||
+		string(packet[len(heartbeatMagic)+1:heartbeatSequenceOffset]) != string(heartbeatSessionID[:]) {
 		return 0, false
 	}
-	return binary.BigEndian.Uint32(packet[len(heartbeatMagic)+1:]), true
+	return binary.BigEndian.Uint32(packet[heartbeatSequenceOffset:]), true
 }
 
 type getCredsFunc func(ctx context.Context, link string, streamID int) (string, string, string, error)

@@ -120,6 +120,41 @@ func TestHeartbeatGroupUsesSharedActivityAcrossStreams(t *testing.T) {
 	}
 }
 
+func TestExpiredHeartbeatSessionCannotBeRevived(t *testing.T) {
+	var sessionID [heartbeatSessionIDSize]byte
+	sessionID[0] = 0x45
+
+	conn1, peer1 := net.Pipe()
+	defer conn1.Close()
+	defer peer1.Close()
+	conn2, peer2 := net.Pipe()
+	defer conn2.Close()
+	defer peer2.Close()
+
+	cancelledOldSession := false
+	oldGroup, unregisterOld := registerHeartbeatConnection(sessionID, conn1, func() {
+		cancelledOldSession = true
+	})
+	defer unregisterOld()
+
+	oldGroup.lastHeartbeat.Store(time.Now().Add(-heartbeatDeadAfter).UnixNano())
+	newGroup, unregisterNew := registerHeartbeatConnection(sessionID, conn2, func() {})
+	defer unregisterNew()
+
+	if newGroup == oldGroup {
+		t.Fatal("a PING after the timeout revived the expired session group")
+	}
+	if !cancelledOldSession {
+		t.Fatal("registering a new session did not cancel the expired session's streams")
+	}
+	if recordHeartbeatPing(oldGroup) {
+		t.Fatal("a late PING from an expired stream was accepted")
+	}
+	if heartbeatGroups.groups[sessionID] != newGroup {
+		t.Fatal("late PING from the old session disturbed the new session")
+	}
+}
+
 func TestHeartbeatTimeoutUnblocksAllRegisteredStreams(t *testing.T) {
 	var sessionID [heartbeatSessionIDSize]byte
 	sessionID[0] = 0x43

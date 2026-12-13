@@ -1506,6 +1506,7 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 	wg := sync.WaitGroup{}
 	wg.Add(3)
 	pongCh := make(chan uint32, 1)
+	reconnectErrCh := make(chan error, 3)
 	var dtlsWriteMu sync.Mutex
 	context.AfterFunc(dtlsctx, func() {
 		if err := dtlsConn.SetDeadline(time.Now()); err != nil {
@@ -1528,6 +1529,12 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 				packetPool.Put(pkt)
 				if writeErr != nil {
 					log.Printf("[STREAM %d] DTLS write failed: %v", streamID, writeErr)
+					if dtlsctx.Err() == nil {
+						select {
+						case reconnectErrCh <- fmt.Errorf("DTLS write failed: %w", writeErr):
+						default:
+						}
+					}
 					return
 				}
 			}
@@ -1541,6 +1548,12 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 		for {
 			n, err1 := dtlsConn.Read(buf)
 			if err1 != nil {
+				if dtlsctx.Err() == nil {
+					select {
+					case reconnectErrCh <- fmt.Errorf("DTLS read failed: %w", err1):
+					default:
+					}
+				}
 				return
 			}
 
@@ -1612,6 +1625,10 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 				dtlsWriteMu.Unlock()
 				if writeErr != nil {
 					log.Printf("[STREAM %d] heartbeat PING write failed: %v", streamID, writeErr)
+					select {
+					case reconnectErrCh <- fmt.Errorf("heartbeat PING write failed: %w", writeErr):
+					default:
+					}
 					dtlscancel()
 					return
 				}
@@ -1639,6 +1656,10 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 					default:
 					}
 					log.Printf("[STREAM %d] heartbeat PONG timeout (sequence %d); reconnecting", streamID, pendingSequence)
+					select {
+					case reconnectErrCh <- fmt.Errorf("heartbeat PONG timeout (sequence %d)", pendingSequence):
+					default:
+					}
 					dtlscancel()
 					return
 				}
@@ -1650,6 +1671,11 @@ func oneDtlsConnection(ctx context.Context, peer *net.UDPAddr, listenConn net.Pa
 	wg.Wait()
 	if err := dtlsConn.SetDeadline(time.Time{}); err != nil {
 		log.Printf("[STREAM %d] Failed to clear DTLS deadline: %s", streamID, err)
+	}
+	select {
+	case reconnectErr := <-reconnectErrCh:
+		return fmt.Errorf("DTLS session lost; reconnecting: %w", reconnectErr)
+	default:
 	}
 	return nil
 }

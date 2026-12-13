@@ -86,24 +86,37 @@ func registerHeartbeatConnection(sessionID [heartbeatSessionIDSize]byte, conn ne
 	}
 }
 
-func closeHeartbeatGroup(sessionID [heartbeatSessionIDSize]byte) {
+// recordHeartbeatPing serializes session activity updates with timeout removal.
+// A PING that wins this lock refreshes the session; a timeout that wins it
+// closes the old group and prevents a late PING from reviving it.
+func recordHeartbeatPing(group *heartbeatGroup) bool {
 	heartbeatGroups.Lock()
-	group := heartbeatGroups.groups[sessionID]
-	if group == nil {
-		heartbeatGroups.Unlock()
-		return
+	defer heartbeatGroups.Unlock()
+	if heartbeatGroups.groups[group.sessionID] != group {
+		return false
 	}
-	delete(heartbeatGroups.groups, sessionID)
+	group.recordPing()
+	return true
+}
+
+func closeHeartbeatGroupIfTimedOut(group *heartbeatGroup) bool {
+	heartbeatGroups.Lock()
+	if heartbeatGroups.groups[group.sessionID] != group || !group.timedOut(time.Now()) {
+		heartbeatGroups.Unlock()
+		return false
+	}
+	delete(heartbeatGroups.groups, group.sessionID)
 	cancels := make([]context.CancelFunc, 0, len(group.streams))
 	for _, cancel := range group.streams {
 		cancels = append(cancels, cancel)
 	}
 	heartbeatGroups.Unlock()
 
-	log.Printf("[HEARTBEAT] SESSION TIMEOUT id=%x; closing %d registered streams", sessionID, len(cancels))
+	log.Printf("[HEARTBEAT] SESSION TIMEOUT id=%x; closing %d registered streams", group.sessionID, len(cancels))
 	for _, cancel := range cancels {
 		cancel()
 	}
+	return true
 }
 
 // parseHeartbeatPing accepts both the legacy 13-byte format and the new
@@ -324,7 +337,11 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 						return
 					}
 					// Any stream's PING refreshes the shared client-session clock.
-					group.recordPing()
+					if !recordHeartbeatPing(group) {
+						log.Printf("[HEARTBEAT] PING for expired session id=%x from %s; closing stream", sessionID, conn.RemoteAddr())
+						cancel2()
+						return
+					}
 				} else if heartbeatGroupRef.Load() != nil {
 					log.Printf("[HEARTBEAT] legacy heartbeat received after session registration from %s; closing", conn.RemoteAddr())
 					cancel2()
@@ -412,9 +429,8 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 				return
 			case <-ticker.C:
 				if group := heartbeatGroupRef.Load(); group != nil {
-					if group.timedOut(time.Now()) {
+					if closeHeartbeatGroupIfTimedOut(group) {
 						log.Printf("[HEARTBEAT] timeout from %s for session id=%x", conn.RemoteAddr(), group.sessionID)
-						closeHeartbeatGroup(group.sessionID)
 						return
 					}
 					continue

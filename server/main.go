@@ -29,7 +29,7 @@ const (
 	heartbeatPacketSize       = heartbeatSequenceOffset + 4
 	heartbeatPingType         = byte(1)
 	heartbeatPongType         = byte(2)
-	heartbeatCheckEvery       = 5 * time.Second
+	heartbeatCheckEvery       = 1 * time.Second
 	heartbeatDeadAfter        = 30 * time.Second
 	heartbeatWriteTimeout     = 10 * time.Second
 )

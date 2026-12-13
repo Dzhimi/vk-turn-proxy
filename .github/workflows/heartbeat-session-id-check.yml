@@ -1,0 +1,38 @@
+name: Heartbeat session ID checks
+
+on:
+  push:
+    branches: ["heartbeat-session-id"]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+
+      - name: Check gofmt
+        run: |
+          fmt_output=$(gofmt -l client/main.go server/main.go client/heartbeat_test.go server/heartbeat_test.go)
+          if [ -n "$fmt_output" ]; then
+            echo "Files need gofmt:"
+            echo "$fmt_output"
+            exit 1
+          fi
+
+      - name: Run tests
+        run: go test ./... -v
+
+      - name: Build client
+        run: go build -o /tmp/vk-turn-client ./client
+
+      - name: Build server
+        run: go build -o /tmp/vk-turn-server ./server

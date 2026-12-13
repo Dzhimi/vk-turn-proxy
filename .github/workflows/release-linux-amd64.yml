@@ -30,6 +30,9 @@ jobs:
       - name: Test heartbeat implementation
         run: go test ./server -run TestHeartbeat -count=1
 
+      - name: Test DTLS-SRTP transport
+        run: go test ./server/srtpwrap -count=1
+
       - name: Build Linux amd64 server
         run: |
           mkdir -p dist
@@ -40,11 +43,15 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: jpn-turn-server-v1.0.0
+          tag_name: jpn-turn-server-v1.1.0
           target_commitish: heartbeat-dev
-          name: JPN TURN Server v1.0.0 (Linux amd64)
+          name: JPN TURN Server v1.1.0 (Linux amd64)
           body: |
-            Linux x86-64 (amd64) server binary with the JPN-compatible DTLS heartbeat.
+            Linux x86-64 (amd64) server binary supporting Legacy DTLS and DTLS-SRTP transports.
+
+- Legacy DTLS mode retains the JPN-compatible heartbeat (15s client PING; 60s server timeout after first PING).
+- SRTP mode uses the DTLS-SRTP profile and RTP/SRTP packet framing compatible with the JPN client.
+- Select SRTP mode with the server flag -srtp; omit it for Legacy DTLS.
 
             - PING interval: 15 seconds (client-side)
             - Server idle timeout: 60 seconds after the first valid heartbeat

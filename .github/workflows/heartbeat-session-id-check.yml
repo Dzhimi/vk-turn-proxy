@@ -19,8 +19,14 @@ jobs:
         with:
           go-version: stable
 
-      - name: Show gofmt diff
-        run: gofmt -d client/main.go server/main.go client/heartbeat_test.go server/heartbeat_test.go
+      - name: Check gofmt
+        run: |
+          fmt_output=$(gofmt -l client/main.go server/main.go client/heartbeat_test.go server/heartbeat_test.go)
+          if [ -n "$fmt_output" ]; then
+            echo "Files need gofmt:"
+            echo "$fmt_output"
+            exit 1
+          fi
 
       - name: Run tests
         run: go test ./... -v

@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestHeartbeatPingAndPong(t *testing.T) {
@@ -79,7 +81,7 @@ func TestHeartbeatRejectsMalformedPing(t *testing.T) {
 	}
 }
 
-func TestCloseHeartbeatGroupCancelsAllRegisteredStreams(t *testing.T) {
+func TestHeartbeatGroupUsesSharedActivityAcrossStreams(t *testing.T) {
 	var sessionID [heartbeatSessionIDSize]byte
 	sessionID[0] = 0x42
 
@@ -90,10 +92,94 @@ func TestCloseHeartbeatGroupCancelsAllRegisteredStreams(t *testing.T) {
 	defer conn2.Close()
 	defer peer2.Close()
 
+	unregister1Group, unregister1 := registerHeartbeatConnection(sessionID, conn1, func() {})
+	defer unregister1()
+	group2, unregister2 := registerHeartbeatConnection(sessionID, conn2, func() {})
+	defer unregister2()
+
+	if unregister1Group != group2 {
+		t.Fatal("streams with the same session ID did not share one heartbeat group")
+	}
+
+	now := time.Now()
+	unregister1Group.lastHeartbeat.Store(now.Add(-heartbeatDeadAfter + time.Second).UnixNano())
+	if unregister1Group.timedOut(now) {
+		t.Fatal("session timed out before the 30-second inactivity threshold")
+	}
+
+	// A PING arriving on the second stream must refresh the shared session clock.
+	group2.recordPing()
+	if group2.timedOut(now.Add(time.Second)) {
+		t.Fatal("activity on another stream did not refresh the shared session clock")
+	}
+
+	group2.lastHeartbeat.Store(now.Add(-heartbeatDeadAfter).UnixNano())
+	if !group2.timedOut(now) {
+		t.Fatal("session did not time out at the 30-second inactivity threshold")
+	}
+}
+
+func TestCloseHeartbeatGroupUnblocksAllRegisteredStreams(t *testing.T) {
+	var sessionID [heartbeatSessionIDSize]byte
+	sessionID[0] = 0x43
+
+	type testStream struct {
+		conn net.Conn
+		peer net.Conn
+		done chan error
+	}
+	streams := make([]testStream, 0, 2)
+	for i := 0; i < 2; i++ {
+		conn, peer := net.Pipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
+		registerHeartbeatConnection(sessionID, conn, cancel)
+		s := testStream{conn: conn, peer: peer, done: make(chan error, 1)}
+		streams = append(streams, s)
+		go func(peer net.Conn, done chan<- error) {
+			buf := make([]byte, 1)
+			_, err := peer.Read(buf)
+			done <- err
+		}(peer, s.done)
+	}
+	defer func() {
+		for _, s := range streams {
+			_ = s.conn.Close()
+			_ = s.peer.Close()
+		}
+	}()
+
+	closeHeartbeatGroup(sessionID)
+
+	for i, s := range streams {
+		select {
+		case err := <-s.done:
+			if err == nil {
+				t.Fatalf("stream %d read unexpectedly succeeded after group shutdown", i+1)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("stream %d remained blocked after group shutdown", i+1)
+		}
+	}
+}
+
+func TestHeartbeatGroupCancellationCallbacksAreAllInvoked(t *testing.T) {
+	var sessionID [heartbeatSessionIDSize]byte
+	sessionID[0] = 0x44
+
+	conn1, peer1 := net.Pipe()
+	defer conn1.Close()
+	defer peer1.Close()
+	conn2, peer2 := net.Pipe()
+	defer conn2.Close()
+	defer peer2.Close()
+
 	var cancelled1 atomic.Bool
 	var cancelled2 atomic.Bool
-	unregister1 := registerHeartbeatConnection(sessionID, conn1, func() { cancelled1.Store(true) })
-	unregister2 := registerHeartbeatConnection(sessionID, conn2, func() { cancelled2.Store(true) })
+	_, unregister1 := registerHeartbeatConnection(sessionID, conn1, func() { cancelled1.Store(true) })
+	_, unregister2 := registerHeartbeatConnection(sessionID, conn2, func() { cancelled2.Store(true) })
 	defer unregister1()
 	defer unregister2()
 

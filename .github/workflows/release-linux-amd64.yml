@@ -52,14 +52,12 @@ jobs:
           body: |
             Linux x86-64 (amd64) server binary supporting Legacy DTLS and DTLS-SRTP transports.
 
-- Legacy DTLS mode retains the JPN-compatible heartbeat (15s client PING; 60s server timeout after first PING).
-- SRTP mode uses the DTLS-SRTP profile and RTP/SRTP packet framing compatible with the JPN client.
-- Select SRTP mode with the server flag -srtp; omit it for Legacy DTLS.
+            - Legacy DTLS mode retains the JPN-compatible heartbeat (15s client PING; 60s server timeout after first PING).
+            - SRTP mode uses the DTLS-SRTP profile and RTP/SRTP packet framing compatible with the JPN client.
+            - Select SRTP mode with the server flag -srtp; omit it for Legacy DTLS.
 
-            - PING interval: 15 seconds (client-side)
-            - Server idle timeout: 60 seconds after the first valid heartbeat
-            - Heartbeat PING/PONG frames are consumed by the DTLS proxy and are not forwarded to WireGuard.
-            - Legacy clients that do not send heartbeat frames retain the previous behavior.
+            Heartbeat PING/PONG frames are consumed by the DTLS proxy and are not forwarded to WireGuard.
+            Legacy clients that do not send heartbeat frames retain the previous behavior.
 
             Built from commit: ${{ github.sha }}
             Source branch: heartbeat-dev

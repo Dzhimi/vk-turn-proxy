@@ -22,23 +22,88 @@ import (
 )
 
 const (
-	heartbeatMagic        = "JPNHBT01"
-	heartbeatPacketSize   = 13
-	heartbeatPingType     = byte(1)
-	heartbeatPongType     = byte(2)
-	heartbeatCheckEvery   = 5 * time.Second
-	heartbeatDeadAfter    = 60 * time.Second
-	heartbeatWriteTimeout = 10 * time.Second
+	heartbeatMagic           = "JPNHBT01"
+	heartbeatLegacyPacketSize = 13
+	heartbeatSessionIDSize   = 16
+	heartbeatSequenceOffset  = len(heartbeatMagic) + 1 + heartbeatSessionIDSize
+	heartbeatPacketSize      = heartbeatSequenceOffset + 4
+	heartbeatPingType        = byte(1)
+	heartbeatPongType        = byte(2)
+	heartbeatCheckEvery      = 5 * time.Second
+	heartbeatDeadAfter       = 60 * time.Second
+	heartbeatWriteTimeout    = 10 * time.Second
 )
 
-func isHeartbeatPing(packet []byte) bool {
-	return len(packet) == heartbeatPacketSize &&
-		string(packet[:len(heartbeatMagic)]) == heartbeatMagic &&
-		packet[len(heartbeatMagic)] == heartbeatPingType
+// heartbeatGroups tracks all DTLS connections opened by one client process.
+// Legacy 13-byte heartbeat packets remain supported, but cannot be grouped.
+var heartbeatGroups = struct {
+	sync.Mutex
+	groups map[[heartbeatSessionIDSize]byte]map[net.Conn]context.CancelFunc
+}{
+	groups: make(map[[heartbeatSessionIDSize]byte]map[net.Conn]context.CancelFunc),
+}
+
+func registerHeartbeatConnection(sessionID [heartbeatSessionIDSize]byte, conn net.Conn, cancel context.CancelFunc) func() {
+	heartbeatGroups.Lock()
+	group := heartbeatGroups.groups[sessionID]
+	if group == nil {
+		group = make(map[net.Conn]context.CancelFunc)
+		heartbeatGroups.groups[sessionID] = group
+	}
+	group[conn] = cancel
+	heartbeatGroups.Unlock()
+
+	return func() {
+		heartbeatGroups.Lock()
+		if group := heartbeatGroups.groups[sessionID]; group != nil {
+			delete(group, conn)
+			if len(group) == 0 {
+				delete(heartbeatGroups.groups, sessionID)
+			}
+		}
+		heartbeatGroups.Unlock()
+	}
+}
+
+func closeHeartbeatGroup(sessionID [heartbeatSessionIDSize]byte) {
+	heartbeatGroups.Lock()
+	group := heartbeatGroups.groups[sessionID]
+	cancels := make([]context.CancelFunc, 0, len(group))
+	for _, cancel := range group {
+		cancels = append(cancels, cancel)
+	}
+	heartbeatGroups.Unlock()
+
+	log.Printf("[HEARTBEAT] SESSION TIMEOUT id=%x; closing %d registered streams", sessionID, len(cancels))
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// parseHeartbeatPing accepts both the legacy 13-byte format and the new
+// 29-byte format containing a shared 16-byte client session ID.
+func parseHeartbeatPing(packet []byte) (sessionID [heartbeatSessionIDSize]byte, sequence uint32, ok bool, hasSessionID bool) {
+	if len(packet) < len(heartbeatMagic) || string(packet[:len(heartbeatMagic)]) != heartbeatMagic ||
+		packet[len(heartbeatMagic)] != heartbeatPingType {
+		return sessionID, 0, false, false
+	}
+
+	if len(packet) == heartbeatLegacyPacketSize {
+		sequence = binary.BigEndian.Uint32(packet[len(heartbeatMagic)+1:])
+		return sessionID, sequence, true, false
+	}
+
+	if len(packet) != heartbeatPacketSize {
+		return sessionID, 0, false, false
+	}
+
+	copy(sessionID[:], packet[len(heartbeatMagic)+1:heartbeatSequenceOffset])
+	sequence = binary.BigEndian.Uint32(packet[heartbeatSequenceOffset:])
+	return sessionID, sequence, true, true
 }
 
 func makeHeartbeatPong(ping []byte) []byte {
-	pong := make([]byte, heartbeatPacketSize)
+	pong := make([]byte, len(ping))
 	copy(pong, ping)
 	pong[len(heartbeatMagic)] = heartbeatPongType
 	return pong
@@ -176,8 +241,16 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 	})
 
 	// Do not enforce the heartbeat timeout until this peer sends its first
-	// valid PING. Older clients therefore keep the original forwarding behavior.
+	// valid PING. Legacy clients remain supported, but only new clients can be grouped.
 	var lastHeartbeat atomic.Int64
+	var heartbeatSessionID [heartbeatSessionIDSize]byte
+	var heartbeatSessionIDSet bool
+	var unregisterHeartbeat func()
+	defer func() {
+		if unregisterHeartbeat != nil {
+			unregisterHeartbeat()
+		}
+	}()
 	var dtlsWriteMu sync.Mutex
 
 	var wg sync.WaitGroup
@@ -206,10 +279,30 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 			}
 
 			packet := buf[:n]
-			if isHeartbeatPing(packet) {
-				sequence := binary.BigEndian.Uint32(packet[len(heartbeatMagic)+1:])
-				log.Printf("[HEARTBEAT] PING RECEIVED from %s (sequence %d)", conn.RemoteAddr(), sequence)
+			if sessionID, sequence, isPing, hasSessionID := parseHeartbeatPing(packet); isPing {
+				if hasSessionID {
+					if !heartbeatSessionIDSet {
+						if lastHeartbeat.Load() != 0 {
+							log.Printf("[HEARTBEAT] protocol changed mid-connection from %s; closing", conn.RemoteAddr())
+							cancel2()
+							return
+						}
+						heartbeatSessionID = sessionID
+						heartbeatSessionIDSet = true
+						unregisterHeartbeat = registerHeartbeatConnection(sessionID, conn, cancel2)
+						log.Printf("[HEARTBEAT] STREAM REGISTERED id=%x from %s", sessionID, conn.RemoteAddr())
+					} else if sessionID != heartbeatSessionID {
+						log.Printf("[HEARTBEAT] SESSION ID CHANGED from %s; closing connection", conn.RemoteAddr())
+						cancel2()
+						return
+					}
+				} else if heartbeatSessionIDSet {
+					log.Printf("[HEARTBEAT] legacy heartbeat received after session registration from %s; closing", conn.RemoteAddr())
+					cancel2()
+					return
+				}
 
+				log.Printf("[HEARTBEAT] PING RECEIVED from %s (sequence %d)", conn.RemoteAddr(), sequence)
 				lastHeartbeat.Store(time.Now().UnixNano())
 				pong := makeHeartbeatPong(packet)
 
@@ -293,8 +386,13 @@ func handleUDPConnection(ctx context.Context, conn net.Conn, connectAddr string)
 					continue
 				}
 				if time.Since(time.Unix(0, last)) > heartbeatDeadAfter {
-					log.Printf("heartbeat timeout from %s; closing session", conn.RemoteAddr())
-					cancel2()
+					if heartbeatSessionIDSet {
+						log.Printf("[HEARTBEAT] timeout from %s for session id=%x", conn.RemoteAddr(), heartbeatSessionID)
+						closeHeartbeatGroup(heartbeatSessionID)
+					} else {
+						log.Printf("[HEARTBEAT] legacy heartbeat timeout from %s; closing connection only", conn.RemoteAddr())
+						cancel2()
+					}
 					return
 				}
 			}

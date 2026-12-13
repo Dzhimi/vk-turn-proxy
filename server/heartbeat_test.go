@@ -125,9 +125,10 @@ func TestHeartbeatTimeoutUnblocksAllRegisteredStreams(t *testing.T) {
 	sessionID[0] = 0x43
 
 	type testStream struct {
-		conn net.Conn
-		peer net.Conn
-		done chan error
+		conn       net.Conn
+		peer       net.Conn
+		serverDone chan error
+		peerDone   chan error
 	}
 	streams := make([]testStream, 0, 2)
 	var group *heartbeatGroup
@@ -145,13 +146,26 @@ func TestHeartbeatTimeoutUnblocksAllRegisteredStreams(t *testing.T) {
 			t.Fatal("streams with the same session ID were placed in different groups")
 		}
 		defer unregister()
-		s := testStream{conn: conn, peer: peer, done: make(chan error, 1)}
+		s := testStream{
+			conn:       conn,
+			peer:       peer,
+			serverDone: make(chan error, 1),
+			peerDone:   make(chan error, 1),
+		}
 		streams = append(streams, s)
+		go func(conn net.Conn, done chan<- error) {
+			buf := make([]byte, 1)
+			_, err := conn.Read(buf)
+			if err != nil {
+				_ = conn.Close()
+			}
+			done <- err
+		}(conn, s.serverDone)
 		go func(peer net.Conn, done chan<- error) {
 			buf := make([]byte, 1)
 			_, err := peer.Read(buf)
 			done <- err
-		}(peer, s.done)
+		}(peer, s.peerDone)
 	}
 	defer func() {
 		for _, s := range streams {
@@ -166,13 +180,18 @@ func TestHeartbeatTimeoutUnblocksAllRegisteredStreams(t *testing.T) {
 	}
 
 	for i, s := range streams {
-		select {
-		case err := <-s.done:
-			if err == nil {
-				t.Fatalf("stream %d read unexpectedly succeeded after group shutdown", i+1)
+		for name, done := range map[string]<-chan error{
+			"server": s.serverDone,
+			"peer":   s.peerDone,
+		} {
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("stream %d %s read unexpectedly succeeded after group shutdown", i+1, name)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("stream %d %s remained blocked after group shutdown", i+1, name)
 			}
-		case <-time.After(time.Second):
-			t.Fatalf("stream %d remained blocked after group shutdown", i+1)
 		}
 	}
 }
